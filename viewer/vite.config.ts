@@ -45,6 +45,8 @@ export default defineConfig({
   },
   base: "./",
   plugins: [vue()],
+  // Dev only: the bot service of the self-contained game's bot seats (?botUrl=/api/bgs/...), if any
+  ...(process.env.GP_SERVER && !building ? { server: { proxy: { "/api/bgs": process.env.GP_SERVER } } } : {}),
   build: {
     outDir: "dist/package",
     emptyOutDir: true,

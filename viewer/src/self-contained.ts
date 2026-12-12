@@ -1,6 +1,7 @@
 import Engine, { FactionVariant } from "@gaia-project/engine";
 import type { Layout } from "@gaia-project/engine/src/engine";
 import { AuctionVariant } from "@gaia-project/engine/src/engine";
+import { moveAI } from "@gaia-project/engine/wrapper";
 import Game from "./components/Game.vue";
 import Wrapper from "./components/Wrapper.vue";
 import { installLocalChat } from "./game-chat";
@@ -30,6 +31,9 @@ export type SelfContainedSetup = {
   players: number;
   seed: string | number;
   moves: string[];
+  // Seats played by bots, through the bot service at botUrl if given (see the engine's moveAI)
+  bots: number[];
+  botUrl: string | undefined;
   options: {
     layout: Layout | undefined;
     auction: AuctionVariant | undefined;
@@ -96,6 +100,8 @@ export function parseSelfContainedSetup(search = "", env: SelfContainedEnv = pro
     players,
     seed: str("seed", env.VUE_APP_seed) ?? Math.floor(Math.random() * 10000),
     moves: env.VUE_APP_moves ? JSON.parse(env.VUE_APP_moves) : [],
+    bots: (str("bots", env.VUE_APP_bots) ?? "").split(",").filter(Boolean).map(Number),
+    botUrl: str("botUrl", env.VUE_APP_botUrl),
     options: {
       layout: (str("layout", env.VUE_APP_layout) ?? undefined) as Layout,
       auction,
@@ -142,7 +148,7 @@ function launchSelfContained(selector = "#app", debug = true, gameComponent = Ga
   // Lost Fleet test position. State URLs take precedence over scenario URLs.
   // Optional loadType and stopMove are supported for state URLs.
   const search = typeof window !== "undefined" ? window.location.search : "";
-  const { moves, options, players, seed } = parseSelfContainedSetup(search, process.env);
+  const { moves, options, players, seed, bots, botUrl } = parseSelfContainedSetup(search, process.env);
   const offlineMode = isOfflineGameMode(search);
   const offlineGameId = offlineMode ? offlineGameIdFromSearch(search) : null;
   console.log("self-contained game setup:", { players, seed, ...options });
@@ -232,6 +238,33 @@ function launchSelfContained(selector = "#app", debug = true, gameComponent = Ga
     emitter.emit("state", data);
   };
 
+  // With bot seats, this device plays the first other seat
+  const human = (seat: number) => !bots.includes(seat);
+  if (bots.length > 0) {
+    emitter.emit("player", { index: [...Array(players).keys()].find(human) });
+  }
+
+  // "Auto leech" (see logic/auto-decide.ts): hot-seat/self-contained play has no per-browser
+  // "my seat" concept - whoever's turn it now is uses the same local preference, exactly
+  // like every other viewer preference (flatBuildings etc.) already does.
+  const autoCharge = () => {
+    const pref = parseAutoChargePreference(emitter.store.state.preferences.autoChargePower as string);
+    const maxPassedRoundLeech = parseAutoChargeMaxPassedRoundLeech(
+      emitter.store.state.preferences.autoChargeMaxPassedRoundLeech as string
+    );
+    autoDecideChargePower(engine, pref, human, maxPassedRoundLeech);
+    engine.generateAvailableCommandsIfNeeded();
+  };
+
+  const playBots = async () => {
+    while (!engine.ended && !human(engine.playerToMove)) {
+      engine = await moveAI(engine, engine.playerToMove, botUrl);
+      autoCharge();
+      persistOfflineGame();
+      emitState(JSON.parse(JSON.stringify(engine)));
+    }
+  };
+
   const unsub = emitter.store.subscribeAction(({ payload, type }) => {
     if (type === "loadFromJSON") {
       const p: LoadFromJson = payload;
@@ -259,25 +292,20 @@ function launchSelfContained(selector = "#app", debug = true, gameComponent = Ga
       // Only save updated version if a full turn was done
       if (copy.newTurn) {
         engine = copy;
-
-        // "Auto leech" (see logic/auto-decide.ts): hot-seat/self-contained play has no per-browser
-        // "my seat" concept - whoever's turn it now is uses the same local preference, exactly
-        // like every other viewer preference (flatBuildings etc.) already does.
-        const pref = parseAutoChargePreference(emitter.store.state.preferences.autoChargePower as string);
-        const maxPassedRoundLeech = parseAutoChargeMaxPassedRoundLeech(
-          emitter.store.state.preferences.autoChargeMaxPassedRoundLeech as string
-        );
-        autoDecideChargePower(engine, pref, undefined, maxPassedRoundLeech);
-        engine.generateAvailableCommandsIfNeeded();
+        autoCharge();
       }
     }
 
     persistOfflineGame(copy.newTurn ? "" : move);
 
     emitState(JSON.parse(JSON.stringify(copy)));
+    if (copy.newTurn) {
+      playBots();
+    }
   });
 
   emitState(JSON.parse(JSON.stringify(initialDisplayEngine)));
+  playBots();
 }
 
 export default launchSelfContained;
